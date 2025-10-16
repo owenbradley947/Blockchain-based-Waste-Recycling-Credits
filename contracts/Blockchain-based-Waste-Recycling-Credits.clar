@@ -8,10 +8,13 @@
 (define-constant ERR_VALIDATOR_NOT_FOUND (err u1007))
 (define-constant ERR_INVALID_VALIDATOR (err u1008))
 (define-constant ERR_ALREADY_VALIDATED (err u1009))
+(define-constant ERR_INVALID_CARBON_RATE (err u1010))
+(define-constant ERR_CARBON_DATA_NOT_FOUND (err u1011))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var total-credits-issued uint u0)
 (define-data-var next-transaction-id uint u1)
+(define-data-var total-carbon-saved uint u0)
 
 (define-map user-balances
     principal
@@ -23,6 +26,22 @@
         name: (string-ascii 50),
         credits-per-kg: uint,
         active: bool,
+    }
+)
+(define-map carbon-footprint-rates
+    uint
+    {
+        waste-type-id: uint,
+        co2-saved-per-kg: uint,
+        active: bool,
+    }
+)
+(define-map user-carbon-savings
+    principal
+    {
+        total-co2-saved: uint,
+        recycling-count: uint,
+        last-updated: uint,
     }
 )
 (define-map validators
@@ -104,6 +123,29 @@
         reward-id: reward-id,
         timestamp: timestamp,
     })
+)
+
+;; Carbon footprint tracking read-only functions
+(define-read-only (get-total-carbon-saved)
+    (var-get total-carbon-saved)
+)
+
+(define-read-only (get-carbon-rate (waste-type-id uint))
+    (map-get? carbon-footprint-rates waste-type-id)
+)
+
+(define-read-only (get-user-carbon-data (user principal))
+    (map-get? user-carbon-savings user)
+)
+
+(define-read-only (calculate-carbon-savings (waste-type-id uint) (amount-kg uint))
+    (match (map-get? carbon-footprint-rates waste-type-id)
+        carbon-rate (if (get active carbon-rate)
+            (ok (* amount-kg (get co2-saved-per-kg carbon-rate)))
+            ERR_INVALID_CARBON_RATE
+        )
+        ERR_CARBON_DATA_NOT_FOUND
+    )
 )
 
 (define-private (is-contract-owner (user principal))
@@ -347,5 +389,87 @@
         (map-set user-balances tx-sender (- user-balance amount))
         (var-set total-credits-issued (- (var-get total-credits-issued) amount))
         (ok true)
+    )
+)
+
+;; Carbon footprint tracking functions
+(define-public (set-carbon-rate
+        (waste-type-id uint)
+        (co2-saved-per-kg uint)
+    )
+    (begin
+        (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (> co2-saved-per-kg u0) ERR_INVALID_CARBON_RATE)
+        (asserts! (is-some (map-get? waste-types waste-type-id)) ERR_INVALID_WASTE_TYPE)
+        (map-set carbon-footprint-rates waste-type-id {
+            waste-type-id: waste-type-id,
+            co2-saved-per-kg: co2-saved-per-kg,
+            active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (update-carbon-rate-status
+        (waste-type-id uint)
+        (active bool)
+    )
+    (begin
+        (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
+        (asserts! (is-some (map-get? carbon-footprint-rates waste-type-id))
+            ERR_CARBON_DATA_NOT_FOUND
+        )
+        (map-set carbon-footprint-rates waste-type-id
+            (merge (unwrap-panic (map-get? carbon-footprint-rates waste-type-id)) { active: active })
+        )
+        (ok true)
+    )
+)
+
+(define-public (record-carbon-savings
+        (waste-type-id uint)
+        (amount-kg uint)
+    )
+    (let (
+            (carbon-rate (unwrap! (map-get? carbon-footprint-rates waste-type-id)
+                ERR_CARBON_DATA_NOT_FOUND
+            ))
+            (co2-saved (* amount-kg (get co2-saved-per-kg carbon-rate)))
+            (current-user-data (default-to {
+                total-co2-saved: u0,
+                recycling-count: u0,
+                last-updated: u0,
+            } (map-get? user-carbon-savings tx-sender)))
+            (current-block burn-block-height)
+        )
+        (asserts! (get active carbon-rate) ERR_INVALID_CARBON_RATE)
+        (asserts! (> amount-kg u0) ERR_INVALID_AMOUNT)
+        (map-set user-carbon-savings tx-sender {
+            total-co2-saved: (+ (get total-co2-saved current-user-data) co2-saved),
+            recycling-count: (+ (get recycling-count current-user-data) u1),
+            last-updated: current-block,
+        })
+        (var-set total-carbon-saved (+ (var-get total-carbon-saved) co2-saved))
+        (ok co2-saved)
+    )
+)
+
+(define-public (get-carbon-impact-report (user principal))
+    (let (
+            (user-data (unwrap! (map-get? user-carbon-savings user)
+                ERR_CARBON_DATA_NOT_FOUND
+            ))
+            (total-global-savings (var-get total-carbon-saved))
+        )
+        (ok {
+            user-co2-saved: (get total-co2-saved user-data),
+            user-recycling-count: (get recycling-count user-data),
+            last-updated: (get last-updated user-data),
+            global-co2-saved: total-global-savings,
+            user-percentage: (if (> total-global-savings u0)
+                (/ (* (get total-co2-saved user-data) u10000) total-global-savings)
+                u0
+            ),
+        })
     )
 )
