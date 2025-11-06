@@ -10,6 +10,7 @@
 (define-constant ERR_ALREADY_VALIDATED (err u1009))
 (define-constant ERR_INVALID_CARBON_RATE (err u1010))
 (define-constant ERR_CARBON_DATA_NOT_FOUND (err u1011))
+(define-constant ERR_INSUFFICIENT_ALLOWANCE (err u1012))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var total-credits-issued uint u0)
@@ -18,6 +19,13 @@
 
 (define-map user-balances
     principal
+    uint
+)
+(define-map allowances
+    {
+        owner: principal,
+        spender: principal,
+    }
     uint
 )
 (define-map waste-types
@@ -138,13 +146,28 @@
     (map-get? user-carbon-savings user)
 )
 
-(define-read-only (calculate-carbon-savings (waste-type-id uint) (amount-kg uint))
+(define-read-only (calculate-carbon-savings
+        (waste-type-id uint)
+        (amount-kg uint)
+    )
     (match (map-get? carbon-footprint-rates waste-type-id)
         carbon-rate (if (get active carbon-rate)
             (ok (* amount-kg (get co2-saved-per-kg carbon-rate)))
             ERR_INVALID_CARBON_RATE
         )
         ERR_CARBON_DATA_NOT_FOUND
+    )
+)
+
+(define-read-only (get-allowance
+        (owner principal)
+        (spender principal)
+    )
+    (default-to u0
+        (map-get? allowances {
+            owner: owner,
+            spender: spender,
+        })
     )
 )
 
@@ -297,6 +320,95 @@
     )
 )
 
+(define-public (approve
+        (spender principal)
+        (amount uint)
+    )
+    (begin
+        (map-set allowances {
+            owner: tx-sender,
+            spender: spender,
+        }
+            amount
+        )
+        (ok true)
+    )
+)
+
+(define-public (increase-allowance
+        (spender principal)
+        (delta uint)
+    )
+    (let ((current (default-to u0
+            (map-get? allowances {
+                owner: tx-sender,
+                spender: spender,
+            })
+        )))
+        (asserts! (> delta u0) ERR_INVALID_AMOUNT)
+        (map-set allowances {
+            owner: tx-sender,
+            spender: spender,
+        }
+            (+ current delta)
+        )
+        (ok true)
+    )
+)
+
+(define-public (decrease-allowance
+        (spender principal)
+        (delta uint)
+    )
+    (let ((current (default-to u0
+            (map-get? allowances {
+                owner: tx-sender,
+                spender: spender,
+            })
+        )))
+        (asserts! (> delta u0) ERR_INVALID_AMOUNT)
+        (map-set allowances {
+            owner: tx-sender,
+            spender: spender,
+        }
+            (if (> current delta)
+                (- current delta)
+                u0
+            ))
+        (ok true)
+    )
+)
+
+(define-public (transfer-from
+        (owner principal)
+        (recipient principal)
+        (amount uint)
+    )
+    (let (
+            (owner-balance (get-user-balance owner))
+            (recipient-balance (get-user-balance recipient))
+            (current-allowance (default-to u0
+                (map-get? allowances {
+                    owner: owner,
+                    spender: tx-sender,
+                })
+            ))
+        )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= owner-balance amount) ERR_INSUFFICIENT_BALANCE)
+        (asserts! (>= current-allowance amount) ERR_INSUFFICIENT_ALLOWANCE)
+        (map-set user-balances owner (- owner-balance amount))
+        (map-set user-balances recipient (+ recipient-balance amount))
+        (map-set allowances {
+            owner: owner,
+            spender: tx-sender,
+        }
+            (- current-allowance amount)
+        )
+        (ok true)
+    )
+)
+
 (define-public (add-reward
         (reward-id uint)
         (name (string-ascii 100))
@@ -400,7 +512,9 @@
     (begin
         (asserts! (is-contract-owner tx-sender) ERR_UNAUTHORIZED)
         (asserts! (> co2-saved-per-kg u0) ERR_INVALID_CARBON_RATE)
-        (asserts! (is-some (map-get? waste-types waste-type-id)) ERR_INVALID_WASTE_TYPE)
+        (asserts! (is-some (map-get? waste-types waste-type-id))
+            ERR_INVALID_WASTE_TYPE
+        )
         (map-set carbon-footprint-rates waste-type-id {
             waste-type-id: waste-type-id,
             co2-saved-per-kg: co2-saved-per-kg,
@@ -439,7 +553,9 @@
                 total-co2-saved: u0,
                 recycling-count: u0,
                 last-updated: u0,
-            } (map-get? user-carbon-savings tx-sender)))
+            }
+                (map-get? user-carbon-savings tx-sender)
+            ))
             (current-block burn-block-height)
         )
         (asserts! (get active carbon-rate) ERR_INVALID_CARBON_RATE)
@@ -467,7 +583,9 @@
             last-updated: (get last-updated user-data),
             global-co2-saved: total-global-savings,
             user-percentage: (if (> total-global-savings u0)
-                (/ (* (get total-co2-saved user-data) u10000) total-global-savings)
+                (/ (* (get total-co2-saved user-data) u10000)
+                    total-global-savings
+                )
                 u0
             ),
         })
